@@ -32,6 +32,7 @@ from ...schedulers.scheduling_flow_match_euler_discrete import (
 )
 from ...utils.system_utils.optimizer import parse_scheduler
 from ...utils.system_utils.logging import debug, info, warn
+from ...utils.optimizer_factory import build_optimizer_with_factory, optimizer_config
 from ...utils.system_utils.misc import get_rank
 from ...utils.typing import *
 from ..base import BaseSystem
@@ -469,7 +470,31 @@ class CCMVoxelDiTSystem(BaseSystem):
 
         return {"loss": total_loss}
 
+    def set_optimizer_factory(self, optimizer_factory):
+        """Attach the generic parent factory hook.
+
+        The factory receives ``[(name, parameter), ...]`` for trainable
+        parameters and returns ``(optimizer, scheduler_or_none)``.  Keeping it
+        as a runtime callable lets the public child stay free of experiment
+        names and settings.
+        """
+
+        self.optimizer_factory = optimizer_factory
+        return self
+
     def configure_optimizers(self):
+        optimizer_factory = getattr(self, "optimizer_factory", None)
+        if optimizer_factory is not None:
+            named_parameters = [
+                (name, parameter)
+                for name, parameter in self.named_parameters()
+                if parameter.requires_grad
+            ]
+            optimizer, scheduler = build_optimizer_with_factory(
+                named_parameters, optimizer_factory
+            )
+            return optimizer_config(optimizer, scheduler)
+
         optimizer_cfg = self.cfg.optimizer
 
         if not hasattr(optimizer_cfg, "args"):
