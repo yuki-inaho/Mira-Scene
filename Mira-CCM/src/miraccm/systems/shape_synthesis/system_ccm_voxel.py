@@ -54,6 +54,75 @@ from miraccm.utils.metrics import (
 from miraccm.utils.save_outputs import save_ccm_outputs
 
 
+def resize_ccm_with_validity(
+    ccm: torch.Tensor,
+    ccm_valid: torch.Tensor,
+    size,
+):
+    """Resize a CCM without letting invalid teacher pixels leak into targets.
+
+    Args:
+        ccm: ``[N, C, H, W]`` teacher CCM.  Values at invalid pixels may be
+            NaN; they are replaced by zero before interpolation.
+        ccm_valid: ``[N, H, W]`` or ``[N, 1, H, W]`` bool teacher mask.
+        size: target ``(height, width)``.
+
+    Returns:
+        ``(resized_ccm, resized_valid)`` where ``resized_ccm`` is float32
+        ``[N, C, H', W']`` and ``resized_valid`` is bool ``[N, 1, H', W']``.
+
+    A source pixel contributes only when it is both teacher-valid and finite.
+    Interpolation is a valid-weight-normalised bilinear resize computed in
+    float32.  An output pixel is eligible iff at least one source pixel in its
+    bilinear support is valid (interpolated valid weight > 0).  Empty support
+    yields zeros and ``False`` (never NaN).  This is a convex combination of
+    valid source values, so outputs stay inside their non-constant bounds.
+    """
+    if ccm.ndim != 4:
+        raise ValueError(f"ccm must have shape [N, C, H, W], got {tuple(ccm.shape)}.")
+    if not isinstance(ccm_valid, torch.Tensor):
+        raise TypeError(f"ccm_valid must be a torch.Tensor, got {type(ccm_valid)}.")
+    if ccm_valid.ndim == 3:
+        ccm_valid = ccm_valid[:, None]
+    if ccm_valid.ndim != 4 or ccm_valid.shape[1] != 1:
+        raise ValueError(
+            "ccm_valid must have shape [N, H, W] or [N, 1, H, W], "
+            f"got {tuple(ccm_valid.shape)}."
+        )
+    if ccm_valid.dtype != torch.bool:
+        raise TypeError(
+            f"ccm_valid must have dtype torch.bool, got {ccm_valid.dtype}."
+        )
+    if ccm_valid.shape[0] != ccm.shape[0] or ccm_valid.shape[-2:] != ccm.shape[-2:]:
+        raise ValueError(
+            f"ccm_valid shape {tuple(ccm_valid.shape)} does not align with "
+            f"ccm shape {tuple(ccm.shape)}."
+        )
+
+    target_h, target_w = int(size[0]), int(size[1])
+    ccm32 = ccm.float()
+    valid = ccm_valid & torch.isfinite(ccm32).all(dim=1, keepdim=True)
+    valid32 = valid.to(dtype=torch.float32)
+    safe_ccm = torch.where(valid, ccm32, ccm32.new_zeros(()))
+
+    numerator = F.interpolate(
+        safe_ccm,
+        size=(target_h, target_w),
+        mode="bilinear",
+        align_corners=False,
+    )
+    denominator = F.interpolate(
+        valid32,
+        size=(target_h, target_w),
+        mode="bilinear",
+        align_corners=False,
+    )
+    support = denominator > 0
+    resized = numerator / denominator.clamp_min(torch.finfo(torch.float32).tiny)
+    resized = torch.where(support, resized, resized.new_zeros(()))
+    return resized, support
+
+
 class CCMVoxelDiTSystem(BaseSystem):
     """
     MMDiT system that uses a 2-D canonical coordinate map as the layout stream.
@@ -284,12 +353,20 @@ class CCMVoxelDiTSystem(BaseSystem):
             )
 
         H_layout = self.cfg.layout_ccm_resolution
-        layout_latent = F.interpolate(
-            ccm.float(),
-            size=(H_layout, H_layout),
-            mode='bilinear',
-            align_corners=False,
-        ).to(dtype=shape_latents.dtype)
+        ccm_valid = batch.get("ccm_valid")
+        if ccm_valid is not None:
+            layout_latent, layout_valid = resize_ccm_with_validity(
+                ccm, ccm_valid, (H_layout, H_layout)
+            )
+            layout_latent = layout_latent.to(dtype=shape_latents.dtype)
+        else:
+            layout_latent = F.interpolate(
+                ccm.float(),
+                size=(H_layout, H_layout),
+                mode='bilinear',
+                align_corners=False,
+            ).to(dtype=shape_latents.dtype)
+            layout_valid = None
 
         latent_dict = {
             'shape': shape_latents,
@@ -418,7 +495,19 @@ class CCMVoxelDiTSystem(BaseSystem):
         else:
             layout_pixel_loss = weighting_4d * layout_diff ** 2
 
-        if self.cfg.layout_masked_loss:
+        if layout_valid is not None:
+            # Teacher validity is authoritative for supervision.  It is not
+            # affected by layout_masked_loss or by conditioning dropout.
+            valid_pixels = layout_valid.to(dtype=layout_pixel_loss.dtype)
+            valid_count = valid_pixels.sum(dim=(1, 2, 3))
+            valid_loss = (layout_pixel_loss * valid_pixels).sum(dim=(1, 2, 3))
+            loss_dict["layout"] = valid_loss / (
+                valid_count * layout_diff.shape[1]
+            ).clamp_min(1.0)
+            loss_dict["layout_support"] = (valid_count > 0).to(
+                dtype=layout_diff.dtype
+            )
+        elif self.cfg.layout_masked_loss:
             layout_mask = layout_mask_for_concat  # [B, 1, H, H], 0/1
             masked_loss = (layout_pixel_loss * layout_mask).sum(dim=(1, 2, 3))  # [B]
             mask_count = layout_mask.sum(dim=(1, 2, 3)).clamp_min(1.0) * layout_diff.shape[1]  # [B], × channels
@@ -456,7 +545,15 @@ class CCMVoxelDiTSystem(BaseSystem):
         loss_dict = self(processed_batch)
 
         loss_shape = loss_dict["shape"].mean()
-        loss_layout = loss_dict["layout"].mean()
+        layout_support = loss_dict.get("layout_support")
+        if layout_support is None:
+            loss_layout = loss_dict["layout"].mean()
+        else:
+            # Average only objects with at least one valid teacher pixel so
+            # empty objects neither dilute the mean nor produce NaN.
+            loss_layout = (
+                loss_dict["layout"] * layout_support
+            ).sum() / layout_support.sum().clamp_min(1.0)
         total_loss = (
             self.cfg.loss_weight_shape * loss_shape
             + self.cfg.loss_weight_layout * loss_layout

@@ -260,6 +260,49 @@ class DataProcessor:
         }
 
     @staticmethod
+    def _prepare_ccm_valid(
+        ccm_valid,
+        ccm: torch.Tensor,
+        batch_size: int,
+        num_instances: int,
+        source_name: str,
+    ):
+        """Validate and flatten an optional bool teacher-validity mask.
+
+        Accepted source shapes are ``[B, NI, H, W]`` and ``[B, NI, 1, H, W]``;
+        the flattened training shape is ``[B*NI, 1, H, W]``.  ``ccm`` is the
+        matching ground-truth CCM and defines the expected N/H/W extent.
+        """
+        if not isinstance(ccm_valid, torch.Tensor):
+            raise TypeError(
+                f"{source_name} must be a torch.Tensor, got {type(ccm_valid)}."
+            )
+        if ccm_valid.dtype != torch.bool:
+            raise TypeError(
+                f"{source_name} must have dtype torch.bool, got {ccm_valid.dtype}."
+            )
+        if ccm_valid.ndim == 5 and ccm_valid.shape[2] == 1:
+            ccm_valid = ccm_valid[:, :, 0]
+        if ccm_valid.ndim != 4:
+            raise ValueError(
+                f"{source_name} must have shape [B, NI, H, W] or [B, NI, 1, H, W], "
+                f"got {tuple(ccm_valid.shape)}."
+            )
+        if ccm_valid.shape[0] != batch_size or ccm_valid.shape[1] != num_instances:
+            raise ValueError(
+                f"{source_name} has N={tuple(ccm_valid.shape[:2])}, but the batch "
+                f"contains B={batch_size}, NI={num_instances}."
+            )
+        if ccm_valid.shape[-2:] != ccm.shape[-2:]:
+            raise ValueError(
+                f"{source_name} spatial size {tuple(ccm_valid.shape[-2:])} does not "
+                f"match the ground-truth CCM size {tuple(ccm.shape[-2:])}."
+            )
+        return ccm_valid.reshape(
+            batch_size * num_instances, 1, *ccm_valid.shape[-2:]
+        ).to(device=ccm.device)
+
+    @staticmethod
     def restore_canonical_coord_map(
         canonical_coord_map_cropped: torch.Tensor,
         crop_params,
@@ -408,7 +451,17 @@ class DataProcessor:
             canonical_coord_map: [B, NI, 3, H, W]  (layout condition from dataloader)
             fov                : [B,]  horizontal FOV in radians (optional)
             canonical_coord_map_cropped : [B, NI, 3, H, W]  (only when use_cropped_condition)
+            ccm_valid          : [B, NI, H, W] or [B, NI, 1, H, W] bool (optional,
+                                 paired with canonical_coord_map)
+            ccm_valid_cropped  : [B, NI, H, W] or [B, NI, 1, H, W] bool (optional,
+                                 paired with canonical_coord_map_cropped)
             crop_params        : crop metadata for restoring cropped CCMs (optional)
+
+        When a validity mask is supplied it is emitted as ``ccm_valid`` shaped
+        [B*NI, 1, H, W].  It is the supervision mask for the teacher CCM; the
+        image mask remains an image-condition input only.  Invalid CCM values
+        (including NaN) are zeroed before any later interpolation.  Batches
+        without either validity field follow the original legacy path.
 
         All outputs are shaped [B*NI, ...].
         processed_batch also contains 'batch_size' (B) and 'NI' for later use.
@@ -458,12 +511,41 @@ class DataProcessor:
         # self.use_cropped_condition; image/mask stay on default path.
         ccm_key = "canonical_coord_map_cropped" if self.use_cropped_condition else "canonical_coord_map"
         ccm_mask = mask_cropped_flat if self.use_cropped_condition else mask_flat
+        ccm_valid_key = "ccm_valid_cropped" if self.use_cropped_condition else "ccm_valid"
+        ccm_valid_source = batch.get(ccm_valid_key)
+        if ccm_valid_source is not None and (
+            ccm_key not in batch or batch[ccm_key] is None
+        ):
+            raise ValueError(
+                f"{ccm_valid_key} was provided without {ccm_key}; "
+                "teacher validity must be paired with its ground-truth CCM."
+            )
+
+        ccm_valid = None
         if ccm_key in batch and batch[ccm_key] is not None:
             ccm = batch[ccm_key].reshape(B * NI, *batch[ccm_key].shape[2:])
-            ccm = ccm * ccm_mask  # zero out background; mask shape: [B*NI, 1, H, W]
+            if ccm_valid_source is not None:
+                ccm_valid = self._prepare_ccm_valid(
+                    ccm_valid_source,
+                    batch[ccm_key],
+                    B,
+                    NI,
+                    ccm_valid_key,
+                )
+                # A non-finite teacher value can never be trusted.  Mask
+                # before any later interpolation/consumption.
+                ccm_valid = ccm_valid & torch.isfinite(ccm).all(dim=1, keepdim=True)
+                ccm = torch.where(ccm_valid, ccm, ccm.new_zeros(()))
+                # Do not multiply by the image condition mask here.  The RGB
+                # mask conditions the image stream; teacher validity alone
+                # decides which CCM values are supervised.
+            else:
+                ccm = ccm * ccm_mask  # legacy background masking
             processed_batch["canonical_coord_map"] = ccm.clamp(min=-0.5, max=0.5)
+            processed_batch["ccm_valid"] = ccm_valid
         else:
             processed_batch["canonical_coord_map"] = None
+            processed_batch["ccm_valid"] = None
 
         # Voxel: [B, NI, Res, Res, Res] -> [B*NI, 1, Res, Res, Res]
         voxel_flat = batch["voxel"].reshape(B * NI, *batch["voxel"].shape[2:])
